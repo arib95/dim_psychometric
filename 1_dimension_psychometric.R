@@ -165,10 +165,11 @@ constant_profile_value <- function(Xdf) {
   if (!n || !ncol(Xdf)) return(rep(NA_character_, n))
 
   ref <- as.character(Xdf[[1L]])
-  same <- rep(TRUE, n)
+  same <- !is.na(ref)
   if (ncol(Xdf) > 1L) {
     for (j in 2:ncol(Xdf)) {
-      same <- same & (as.character(Xdf[[j]]) == ref)
+      value <- as.character(Xdf[[j]])
+      same <- same & !is.na(value) & (value == ref)
     }
   }
 
@@ -186,52 +187,43 @@ warn_diag_subsample <- function(tag, n_used, n_total, cap, pool_label = "rows") 
 
 # --- Nearest Neighbor Helpers (Vectorized/Fast) ---
 
-# Fast single pass: first and second NN using max.col
-.two_nn_from_distvec <- function(D, eps = .Machine$double.eps) {
-  # Convert compact dist vector to full matrix (Internal C function, very fast)
-  # Memory note: For N=1000, this is only ~8MB.
-  M <- as.matrix(D)
-  n <- nrow(M)
-  
-  if (n < 2L) return(list(d1 = numeric(0), d2 = numeric(0)))
-  
-  # Set diagonal to Inf so we don't find the point itself
-  diag(M) <- Inf
-  
-  # Find 1st NN (min distance is max negative distance)
-  negM <- -M
-  idx1 <- max.col(negM, ties.method = "first")
-  d1 <- M[cbind(seq_len(n), idx1)]
-  
-  # Find 2nd NN by masking the first
-  negM[cbind(seq_len(n), idx1)] <- -Inf
-  idx2 <- max.col(negM, ties.method = "first")
-  d2 <- M[cbind(seq_len(n), idx2)]
-  
-  # Safety clamp
-  d1 <- pmax(d1, eps)
-  d2 <- pmax(d2, d1 + eps)
-  
-  list(d1 = d1, d2 = d2)
+load_main_twonn_core <- function() {
+  root_hint <- get0("METHOD_ROOT_DIR", ifnotfound = NA_character_, inherits = TRUE)
+  main_hint <- get0("main_path", ifnotfound = NA_character_, inherits = TRUE)
+  source_files <- vapply(sys.frames(), function(frame) {
+    path <- get0("ofile", envir = frame, inherits = FALSE)
+    if (is.character(path) && length(path) == 1L) path else NA_character_
+  }, character(1L))
+  candidates <- unique(stats::na.omit(c(
+    file.path(root_hint, "tools", "twonn_core.R"),
+    file.path(dirname(main_hint), "tools", "twonn_core.R"),
+    file.path(dirname(source_files), "tools", "twonn_core.R"),
+    file.path(getwd(), "tools", "twonn_core.R"),
+    file.path(dirname(getwd()), "tools", "twonn_core.R")
+  )))
+  path <- candidates[file.exists(candidates)][1L]
+  if (!length(path) || is.na(path)) stop("Cannot find tools/twonn_core.R")
+  core <- new.env(parent = baseenv())
+  sys.source(path, envir = core)
+  core
 }
 
-# TwoNN intrinsic dimension without materialising the full matrix
-twonn_id_from_dist <- function(D, eps = 1e-8, trim = 0.02) {
-  n <- attr(D, "Size")
-  if (n < 3L) return(NA_real_)
-  
-  nn <- .two_nn_from_distvec(D, eps)
-  r  <- nn$d2 / nn$d1
-  r  <- r[is.finite(r) & r > 1]
-  
-  if (!length(r)) return(NA_real_)
-  
-  lr <- sort(log(r))
-  k  <- floor(trim * length(lr))
-  if (k > 0 && 2 * k < length(lr)) lr <- lr[(k + 1):(length(lr) - k)]
-  
-  1 / mean(lr)
+twonn_core <- load_main_twonn_core()
+twonn_nearest_distances <- twonn_core$twonn_nearest_distances
+
+.two_nn_from_distvec <- function(D, eps = .Machine$double.eps) {
+  nn <- twonn_nearest_distances(D)
+  nn$d1 <- pmax(nn$d1, eps)
+  nn$d2 <- pmax(nn$d2, nn$d1 + eps)
+  nn
 }
+
+twonn_id_from_dist <- function(D, eps = 1e-8, trim = 0.02,
+                               preserve_positive_ties = FALSE, diagnostics = FALSE) {
+  twonn_estimate(D, epsilon = eps, trim = trim,
+    preserve_positive_ties = preserve_positive_ties, diagnostics = diagnostics)
+}
+environment(twonn_id_from_dist) <- twonn_core
 
 first_nn_d1 <- function(D) {
   n <- attr(D, "Size")
@@ -276,6 +268,7 @@ twonn_core_by_slope <- function(D, min_frac = 0.30, w = 20, slope_tol = 0.08, rm
   y <- log(1 - u)
   
   k0 <- max(20L, floor(min_frac * m))
+  if (k0 > m - 2L) return(seq_len(m))
   slope <- rmse <- rep(NA_real_, m)
   
   for (k in k0:(m - 2L)) {
@@ -624,58 +617,44 @@ survivors_from_weights <- function(w,
 
 # --- PCA and Residuals Helpers ---
 
-design_with_map <- function(X) {
-  Xg <- as.data.frame(X, check.names = TRUE, stringsAsFactors = FALSE)
-  if (!ncol(Xg)) stop("[design_with_map] input has 0 columns")
-  
-  # Filter constant cols
-  keep <- vapply(Xg, function(v) length(unique(na.omit(v))) >= 1L, logical(1))
-  if (!any(keep)) stop("[design_with_map] all columns are NA-only")
-  Xg <- Xg[, keep, drop = FALSE]
-  
-  # Type standardization for modeling
-  for (nm in names(Xg)) {
-    v <- Xg[[nm]]
-    if (is.ordered(v)) {
-      if (isTRUE(TREAT_ORDINALS_AS_NOMINAL)) {
-        Xg[[nm]] <- factor(v, levels = levels(v), ordered = FALSE, exclude = NULL)
-      } else {
-        Xg[[nm]] <- as.numeric(v)
-      }
-      next
+source_representation_core <- function() {
+  root_hint <- get0("METHOD_ROOT_DIR", ifnotfound = NA_character_, inherits = TRUE)
+  main_hint <- get0("main_path", ifnotfound = NA_character_, inherits = TRUE)
+  candidates <- unique(stats::na.omit(c(
+    file.path(root_hint, "tools", "representation_core.R"),
+    file.path(dirname(main_hint), "tools", "representation_core.R"),
+    file.path(getwd(), "tools", "representation_core.R"),
+    file.path(dirname(getwd()), "tools", "representation_core.R")
+  )))
+  path <- candidates[file.exists(candidates)][1L]
+  if (!length(path) || is.na(path)) stop("Cannot find tools/representation_core.R")
+  source(path, local = parent.frame(), chdir = FALSE)
+  invisible(path)
+}
+
+source_representation_core()
+
+main_representation_input <- function(X, source_data, source_rows, encoding) {
+  if (!identical(encoding, "numeric")) return(X)
+  input <- as.data.frame(source_data[source_rows, names(X), drop = FALSE], check.names = FALSE)
+  for (item in names(input)) {
+    scores <- input[[item]]
+    if (is.factor(scores) || is.character(scores)) scores <- representation_numeric_values(scores)
+    if (!is.numeric(scores) || any(!is.finite(scores))) {
+      stop("Numeric representation requires finite scored responses in item: ", item)
     }
-    if (is.numeric(v) || is.integer(v)) next
-    if (is.logical(v)) {
-      Xg[[nm]] <- factor(v, levels = c(FALSE, TRUE))
-      next
-    }
-    if (is.factor(v)) next
-    if (is.matrix(v)) {
-      Xg[[nm]] <- as.numeric(v)
-      next
-    }
-    Xg[[nm]] <- factor(as.character(v))
+    input[[item]] <- scores
   }
-  
-  fml <- as.formula(paste("~", paste(colnames(Xg), collapse = " + "), "-1"))
-  tm <- terms(fml, data = Xg)
-  MM <- model.matrix(tm, data = Xg)
-  storage.mode(MM) <- "double"
-  
-  # Filter zero variance in design matrix
-  ok <- apply(MM, 2L, function(col) {
-    v <- stats::var(as.numeric(col), na.rm = TRUE)
-    is.finite(v) && v > 1e-12
-  })
-  
-  if (!any(ok)) stop("[design_with_map] all encoded columns were ~zero-variance")
-  
-  assign <- attr(MM, "assign")
-  tl <- attr(tm, "term.labels")
-  varmap <- tl[assign]
-  MM <- MM[, ok, drop = FALSE]
-  attr(MM, "varmap") <- varmap[ok]
-  MM
+  rownames(input) <- rownames(X)
+  input
+}
+
+design_with_map <- function(X) {
+  prep <- prepare_representation(X, treat_ordinals_as_nominal = TREAT_ORDINALS_AS_NOMINAL)
+  encoded <- representation_encode(X, prep$preprocess)
+  attr(encoded, "varmap") <- unname(prep$preprocess$varmap)
+  attr(encoded, "levelmap") <- unname(prep$preprocess$levelmap)
+  encoded
 }
 
 residualise_foldsafe <- function(Xenc, Base, folds, k_gam = 6) {
@@ -917,6 +896,11 @@ df <- readr::read_csv2(
 
 id_col <- if ("participant_id" %in% names(df)) "participant_id" else names(df)[1]
 ids_all <- as.character(df[[id_col]])
+representation_encoding <- get0("METHOD_REPRESENTATION_ENCODING", ifnotfound = NULL, inherits = FALSE)
+if (!is.null(representation_encoding) &&
+    !identical(representation_encoding, "nominal") && !identical(representation_encoding, "numeric")) {
+  stop("METHOD_REPRESENTATION_ENCODING must be 'nominal' or 'numeric'.")
+}
 
 # Clean columns
 drop_pattern <- "(?i)diagnosis|SCID|NODIAG"
@@ -964,6 +948,7 @@ for (nm in names(X)) {
 }
 
 keep <- stats::complete.cases(X) & !is.na(ids_all) & ids_all != ""
+participant_source_row <- which(keep)
 X <- X[keep, , drop = FALSE]
 ids_all <- ids_all[keep]
 rownames(X) <- make.unique(ids_all)
@@ -1271,10 +1256,12 @@ if (dedup_mode_eff == "gower_complete") {
 
 # Drop constant columns and optionally trim high-correlation pairs
 drop_constant_cols <- function(X) {
-  keep <- vapply(X, function(v) length(unique(na.omit(v))) >= 1L, logical(1))
+  keep <- vapply(X, function(v) length(unique(na.omit(v))) >= 2L, logical(1))
   X[, keep, drop = FALSE]
 }
-X_pred <- drop_constant_cols(X)
+X <- drop_constant_cols(X)
+if (ncol(X) < 2L) stop("Fewer than two nonconstant predictors remain.")
+X_pred <- X
 
 if (DO_CORR_TRIM) {
   corr_trim <- function(X, thr = 0.95) {
@@ -1329,15 +1316,6 @@ if (identical(WEIGHTING_MODE, "id_guided")) {
     with_seed_core <- .with_seed
     environment(with_seed_core) <- worker_parent
 
-    two_nn_from_distvec_core <- .two_nn_from_distvec
-    environment(two_nn_from_distvec_core) <- worker_parent
-
-    twonn_id_from_dist_core <- twonn_id_from_dist
-    environment(twonn_id_from_dist_core) <- list2env(
-      list(.two_nn_from_distvec = two_nn_from_distvec_core),
-      parent = worker_parent
-    )
-
     prep_X_for_gower_core <- prep_X_for_gower
     environment(prep_X_for_gower_core) <- list2env(
       list(
@@ -1363,7 +1341,7 @@ if (identical(WEIGHTING_MODE, "id_guided")) {
         prep_X_for_gower = prep_X_for_gower_core,
         make_NS_cache = make_NS_cache_core,
         gower_opt_stochastic_weights = gower_opt_stochastic_weights_core,
-        twonn_id_from_dist = twonn_id_from_dist_core,
+        twonn_id_from_dist = twonn_id_from_dist,
         RARE_LEVEL_MIN_PROP = RARE_LEVEL_MIN_PROP,
         FIX_REP_SUBSET = FIX_REP_SUBSET,
         W_EVAL_PER_ITER = get0("W_EVAL_PER_ITER", ifnotfound = 50L, inherits = TRUE)
@@ -1586,7 +1564,9 @@ if (identical(WEIGHTING_MODE, "id_guided")) {
       n_runs = n_runs,
       ref_run = 1L,
       min_prop = GOWER_MULTI_MIN_PROP,
+      initial_ID = vapply(wopt_list, function(z) z$history$ID[[1L]], numeric(1L)),
       final_ID = final_ID_vec,
+      calibration_rows = lapply(wopt_list, `[[`, "idx_used"),
       thr_tail = thr_tail_vec,
       survivors_ref = sel_ref$survivors,
       survivors_ref_active = sel_ref$active_survivors,
@@ -1720,62 +1700,36 @@ if (length(diag_idx) >= 3L) {
 # 5. PCA, Whitening, and Residuals
 # ==============================================================================
 
-# Expand design matrix
-Xenc <- design_with_map(X)
-varmap <- attr(Xenc, "varmap")
-vars <- unique(varmap)
-
-# Distribute Gower weights to encodings; standardise first so PCA retains weights
-w_enc <- setNames(rep(1, ncol(Xenc)), colnames(Xenc))
-alloc <- table(varmap)
-for (nm in names(alloc)) {
-  idx <- which(varmap == nm)
-  wj <- w_all[nm]
-  if (!is.finite(wj)) wj <- 1
-  w_enc[idx] <- wj / length(idx)
+representation_input <- main_representation_input(X, df, participant_source_row, representation_encoding)
+representation_prepared <- prepare_representation(representation_input,
+  nominal_items = if (identical(representation_encoding, "nominal")) names(X) else NULL,
+  treat_ordinals_as_nominal = TREAT_ORDINALS_AS_NOMINAL)
+m_star <- max(2L, as.integer(M_STAR_FIXED))
+spectrum_rank <- max(m_star, as.integer(get0("METHOD_SPECTRUM_RANK", ifnotfound = m_star)))
+base_representation <- fit_representation(
+  selected_items = survivors, item_weights = w_full,
+  decomp_method = BASE_DECOMP_METHOD, rank = spectrum_rank,
+  prepared = representation_prepared, seed = SEED_GLOBAL
+)
+k_eff <- base_representation$rank
+if (k_eff < m_star) {
+  warning(sprintf("Requested %d base components; only %d are feasible.", m_star, k_eff))
+  m_star <- k_eff
 }
-Z0 <- scale(Xenc, center = TRUE, scale = TRUE)
-Z0[!is.finite(Z0)] <- 0
-Xenc_w <- sweep(Z0, 2, sqrt(pmax(w_enc, 0)), "*")
-
-m_star <- as.integer(M_STAR_FIXED)
+Xenc <- representation_encode(representation_input, base_representation$preprocess)
+varmap <- unname(base_representation$preprocess$varmap)
+levelmap <- unname(base_representation$preprocess$levelmap)
+w_enc <- base_representation$encoded_weights
+Z0 <- representation_prepared$X_std[, colnames(Xenc), drop = FALSE]
+Xenc_w <- sweep(Z0, 2L, sqrt(w_enc), "*")
+attr(Xenc_w, "varmap") <- varmap
 Z <- Xenc_w
-
-BASE_DECOMP_METHOD <- tolower(BASE_DECOMP_METHOD)
-if (!BASE_DECOMP_METHOD %in% c("robust_pca", "pca")) {
-  stop("Unknown BASE_DECOMP_METHOD: ", BASE_DECOMP_METHOD)
-}
-
-k_eff <- max(2L, min(m_star, nrow(Z) - 1L, ncol(Z)))
-
-if (identical(BASE_DECOMP_METHOD, "robust_pca")) {
-  rp <- rrcov::PcaHubert(
-    x        = Z,
-    k        = k_eff,
-    kmax     = k_eff,
-    scale    = FALSE,
-    signflip = TRUE
-  )
-  Base <- rp@scores[, 1:m_star, drop = FALSE]
-  base_loadings <- rp@loadings[, 1:m_star, drop = FALSE]
-  base_spectrum <- rp@eigenvalues[seq_len(k_eff)]
-} else {
-  pc <- stats::prcomp(Z, center = FALSE, scale. = FALSE, rank. = k_eff)
-  Base <- pc$x[, 1:m_star, drop = FALSE]
-  base_loadings <- pc$rotation[, 1:m_star, drop = FALSE]
-  base_spectrum <- pc$sdev[seq_len(k_eff)]^2
-}
-
-base_total_var <- sum(apply(Z, 2, stats::var))
-base_explained_variance_ratio <- base_spectrum / pmax(base_total_var, 1e-12)
-
-colnames(Base) <- paste0("b", seq_len(ncol(Base)))
-colnames(base_loadings) <- paste0("b", seq_len(ncol(base_loadings)))
-
-# Base[, 1] <- -Base[, 1]
-# base_loadings[, 1] <- -base_loadings[, 1]
-# Base[, 2] <- -Base[, 2]
-# base_loadings[, 2] <- -base_loadings[, 2]
+Base <- base_representation$scores[, seq_len(m_star), drop = FALSE]
+base_loadings <- base_representation$loadings[, seq_len(m_star), drop = FALSE]
+base_spectrum <- base_representation$spectrum
+base_total_var <- base_representation$total_variance
+base_explained_variance_ratio <- base_representation$explained_variance_ratio
+BASE_DECOMP_METHOD <- if (base_representation$decomp_method == "robpca") "robust_pca" else "pca"
 
 Base_A <- as.data.frame(Base[, 1:2, drop = FALSE])
 colnames(Base_A) <- c("b1", "b2")
@@ -1874,6 +1828,18 @@ build_item_component_correlations_bundle <- function(Zmat, map, scores2d) {
   rownames(out) <- vars
   colnames(out) <- c("u1", "u2")
   out
+}
+
+knn_graph <- function(X, k = 15L) {
+  n <- nrow(X)
+  k <- as.integer(min(k, n - 1L))
+  if (k < 1L) return(igraph::make_empty_graph(n, directed = FALSE))
+  idx <- RANN::nn2(X, X, k = k + 1L)$nn.idx
+  neighbours <- vapply(seq_len(n), function(i) {
+    head(idx[i, idx[i, ] != i], k)
+  }, integer(k))
+  edges <- cbind(rep(seq_len(n), each = k), as.vector(neighbours))
+  igraph::simplify(igraph::graph_from_edgelist(edges, directed = FALSE))
 }
 
 if (!isTRUE(RUN_RESIDUAL_DIAGNOSTICS)) {
@@ -2175,13 +2141,6 @@ cat(sprintf("[Resid-only] ID(F'): TwoNN_all=%.2f | TwoNN_core=%.2f | LB_core=%.2
             ID_Fp_all, ID_Fp_core, ID_Fp_LB, if (exists("core_Fp")) length(core_Fp) else "NA"))
 
 # Clustering in B' (Louvain on kNN graph)
-knn_graph <- function(X, k = 15) {
-  idx <- RANN::nn2(X, X, k = pmin(k + 1L, nrow(X)))$nn.idx[, -1L, drop = FALSE]
-  i <- rep(seq_len(nrow(X)), each = ncol(idx))
-  j <- as.vector(idx)
-  g <- igraph::graph_from_edgelist(cbind(i, j), directed = FALSE)
-  igraph::simplify(g)
-}
 gF <- knn_graph(Bprime, k = 15)
 clF <- igraph::cluster_louvain(gF)$membership
 
@@ -2804,6 +2763,7 @@ write_csv(w_tbl, "gower_weights_id_guided.csv")
 enc_map <- data.frame(
   mm_col = colnames(Xenc),
   source_var = as.character(varmap),
+  response_level = levelmap,
   weight_share = as.numeric(w_enc[colnames(Xenc)]),
   stringsAsFactors = FALSE
 )
@@ -3308,13 +3268,32 @@ if (!is.null(varmap)) {
 
 pc_scores_2d <- as.matrix(Base_A)
 colnames(pc_scores_2d) <- c("u1", "u2")
+stopifnot(identical(ids_base, rownames(pc_scores_2d)))
+if (max(abs(apply(pc_scores_2d, 2L, stats::var) - base_spectrum[1:2])) > 1e-8) {
+  stop("Score coordinates and exported spectrum describe different representations.")
+}
 
 saveRDS(list(
   participant_id = ids_base,
+  source_row = participant_source_row,
   pc_scores_2d = pc_scores_2d,
   spectrum = base_spectrum,
   explained_variance_ratio = base_explained_variance_ratio,
-  selected_items = survivors,
+  total_variance = base_representation$total_variance,
+  robust_eigenvalues = base_representation$robust_eigenvalues,
+  robust_configuration = base_representation$robust_configuration,
+  model_eigenvalues = base_representation$model_eigenvalues,
+  encoding_version = base_representation$encoding_version,
+  input_encoding = base_representation$input_encoding,
+  variance_definition = base_representation$variance_definition,
+  rank = base_representation$rank,
+  rank_limited = base_representation$rank_limited,
+  preprocess = base_representation$preprocess,
+  loadings = base_representation$loadings,
+  component_center = base_representation$component_center,
+  encoded_weights = base_representation$encoded_weights,
+  representation = base_representation,
+  selected_items = base_representation$selected_items,
   weights = w_full,
   item_component_correlations = item_component_correlations_base,
   weighting_mode = WEIGHTING_MODE,

@@ -8,12 +8,8 @@ gower_opt_is_nominal_fast_path <- function(Xdf, type = NULL) {
 }
 
 gower_opt_nominal_codes <- function(x) {
-  factor_x <- if (is.factor(x) || is.logical(x)) {
-    factor(as.character(x), exclude = NULL)
-  } else {
-    factor(x, exclude = NULL)
-  }
-  as.integer(factor_x)
+  if (is.factor(x)) return(as.integer(x))
+  as.integer(factor(x, exclude = NA))
 }
 
 gower_opt_make_nominal_mismatch_cache <- function(Xdf) {
@@ -29,12 +25,18 @@ gower_opt_make_nominal_mismatch_cache <- function(Xdf) {
   pair_i <- sequence((n - 1L):1L) + pair_j
 
   N_list <- vector("list", p)
+  has_missing <- any(vapply(Xdf, anyNA, logical(1)))
+  S_list <- if (has_missing) vector("list", p) else NULL
   for (j in seq_len(p)) {
     z <- gower_opt_nominal_codes(Xdf[[j]])
-    N_list[[j]] <- as.raw(as.integer(z[pair_i] != z[pair_j]))
+    observed <- !is.na(z[pair_i]) & !is.na(z[pair_j])
+    mismatch <- rep(FALSE, n_pairs)
+    mismatch[observed] <- z[pair_i[observed]] != z[pair_j[observed]]
+    N_list[[j]] <- as.raw(as.integer(mismatch))
+    if (has_missing) S_list[[j]] <- as.raw(as.integer(observed))
   }
 
-  list(N = N_list, S = NULL, n = n, n_pairs = n_pairs, nominal_raw = TRUE)
+  list(N = N_list, S = S_list, n = n, n_pairs = n_pairs, nominal_raw = TRUE)
 }
 
 gower_opt_make_ns_cache <- function(Xdf, type = NULL, gower_fun = NULL) {
@@ -71,18 +73,22 @@ gower_opt_cache_N <- function(cache, j) {
 }
 
 gower_opt_cache_S <- function(cache, j) {
-  if (isTRUE(cache$nominal_raw)) 1 else cache$S[[j]]
+  if (isTRUE(cache$nominal_raw)) {
+    if (is.null(cache$S)) 1 else as.integer(cache$S[[j]])
+  } else cache$S[[j]]
 }
 
 gower_opt_initial_state <- function(cache, w) {
   if (isTRUE(cache$nominal_raw)) {
     num <- numeric(cache$n_pairs)
+    den <- if (is.null(cache$S)) sum(w) else numeric(cache$n_pairs)
     for (j in seq_along(w)) {
       if (is.finite(w[[j]]) && w[[j]] != 0) {
         num <- num + w[[j]] * as.integer(cache$N[[j]])
+        if (!is.null(cache$S)) den <- den + w[[j]] * as.integer(cache$S[[j]])
       }
     }
-    return(list(num = num, den = sum(w, na.rm = TRUE)))
+    return(list(num = num, den = den))
   }
 
   list(
@@ -92,7 +98,8 @@ gower_opt_initial_state <- function(cache, w) {
 }
 
 gower_opt_dist_from_num_den <- function(num, den, n_rows) {
-  Dvec <- num / pmax(den, .Machine$double.eps)
+  Dvec <- num / den
+  Dvec[!is.finite(Dvec) | rep_len(den <= 0, length(Dvec))] <- NA_real_
   attr(Dvec, "Size") <- n_rows
   attr(Dvec, "Diag") <- FALSE
   attr(Dvec, "Upper") <- FALSE
@@ -101,7 +108,9 @@ gower_opt_dist_from_num_den <- function(num, den, n_rows) {
 }
 
 gower_opt_calc_id <- function(num, den, n_rows, id_fun) {
-  id_fun(gower_opt_dist_from_num_den(num, den, n_rows))
+  D <- gower_opt_dist_from_num_den(num, den, n_rows)
+  if (any(!is.finite(D))) return(Inf)
+  id_fun(D)
 }
 
 gower_opt_sample <- function(x, size, seed = NULL, seed_fun = NULL) {
@@ -142,6 +151,7 @@ gower_opt_stochastic_weights <- function(cache,
   den_cur <- state$den
 
   id <- gower_opt_calc_id(num_cur, den_cur, n_rows, id_fun)
+  if (length(id) != 1L || !is.finite(id)) stop("Initial Gower geometry has an undefined intrinsic-dimension estimate.")
   hist <- data.frame(iter = 0L, ID = id, changed = NA_character_, note = NA_character_)
 
   if (verbose) {

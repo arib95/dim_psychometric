@@ -15,7 +15,7 @@ default_method_sensitivity_cfg <- list(
   scale_spec_path = "data/16pf_scale_spec.csv",
   setup_script = "0_setup.R",
   out_dir = "out/method_sensitivity_16pf",
-  bam_threads = "all_but_one",
+  bam_threads = 1L,
   omp_threads = 1L,
   blas_threads = 1L,
   seed = 42L,
@@ -38,13 +38,19 @@ default_method_sensitivity_cfg <- list(
   split_half_data_cache = TRUE,
   post_parallel_diagnostics = FALSE,
   spectrum_rank = 10L,
+  representation_encoding = "nominal",
   baseline_reps = 500L,
   baseline_subset_modes = c("unstratified", "stratified_by_scale"),
   distance_eval_n = 1200L,
   distance_eval_k = 15L,
-  ncores_par = 4L,
+  ncores_par = "all_but_one",
+  allow_reduced_workers = FALSE,
+  future_globals_maxsize = 2 * 1024^3,
   future_scheduling = 1,
-  save_plots = TRUE
+  save_plots = TRUE,
+  checkpoint_enabled = TRUE,
+  checkpoint_resume = TRUE,
+  checkpoint_baseline_tasks = TRUE
 )
 
 `%||%` <- function(x, y) if (is.null(x)) y else x
@@ -75,18 +81,130 @@ source_gower_optimizer_core <- function(root_dir = NULL) {
 
 source_gower_optimizer_core()
 
-limit_worker_threads <- function() {
-  RhpcBLASctl::blas_set_num_threads(1)
-  RhpcBLASctl::omp_set_num_threads(1)
-  data.table::setDTthreads(1)
-  Sys.setenv(
-    OMP_NUM_THREADS = "1",
-    OPENBLAS_NUM_THREADS = "1",
-    MKL_NUM_THREADS = "1",
-    VECLIB_MAXIMUM_THREADS = "1",
-    BLAS_NUM_THREADS = "1",
-    NUMEXPR_NUM_THREADS = "1"
+source_representation_core <- function(root_dir = NULL) {
+  candidates <- unique(stats::na.omit(c(
+    if (!is.null(root_dir) && nzchar(root_dir)) file.path(root_dir, "tools", "representation_core.R") else NA_character_,
+    file.path(getwd(), "tools", "representation_core.R"),
+    file.path(getwd(), "representation_core.R"),
+    file.path(dirname(getwd()), "tools", "representation_core.R")
+  )))
+  core_path <- candidates[file.exists(candidates)][1]
+  if (!length(core_path) || is.na(core_path)) stop("Cannot find tools/representation_core.R")
+  source(core_path, local = parent.frame(), chdir = FALSE)
+  invisible(core_path)
+}
+
+source_representation_core()
+
+source_post_support <- function(name, root_dir = NULL) {
+  candidates <- unique(stats::na.omit(c(
+    if (!is.null(root_dir)) file.path(root_dir, "tools", name) else NA_character_,
+    file.path(getwd(), "tools", name), file.path(getwd(), name),
+    file.path(dirname(getwd()), "tools", name)
+  )))
+  path <- candidates[file.exists(candidates)][1L]
+  if (!length(path) || is.na(path)) stop("Cannot find tools/", name)
+  source(path, local = parent.frame(), chdir = FALSE)
+  invisible(path)
+}
+
+source_post_support("twonn_core.R")
+source_post_support("runtime_resources.R")
+
+
+checkpoint_fingerprint <- function(value) {
+  path <- tempfile(fileext = ".rds")
+  on.exit(unlink(path), add = TRUE)
+  saveRDS(value, path, version = 2L, compress = FALSE)
+  unname(tools::md5sum(path))
+}
+
+make_post_checkpoint_context <- function(cfg, source_paths, input_paths) {
+  if (!isTRUE(cfg$checkpoint_enabled)) return(list(enabled = FALSE))
+  paths <- unique(c(source_paths, input_paths))
+  if (any(!file.exists(paths))) stop("Missing checkpoint provenance file: ", paste(paths[!file.exists(paths)], collapse = ", "))
+  paths <- normalizePath(paths, mustWork = TRUE)
+  key_cfg <- cfg[setdiff(names(cfg), c("checkpoint_enabled", "checkpoint_resume", "checkpoint_baseline_tasks", ".checkpoint_context"))]
+  key_cfg <- key_cfg[sort(names(key_cfg))]
+  packages <- c("cluster", "rrcov", "readr", "dplyr", "tidyr", "future", "future.apply")
+  provenance <- list(
+    schema = 1L,
+    configuration = key_cfg,
+    file_md5 = tools::md5sum(sort(paths)),
+    R_version = R.version.string,
+    RNG_kind = RNGkind(),
+    package_versions = stats::setNames(vapply(packages, function(pkg) as.character(utils::packageVersion(pkg)), character(1)), packages)
   )
+  signature <- checkpoint_fingerprint(provenance)
+  directory <- file.path(cfg$out_dir, ".post_checkpoints", signature)
+  dir.create(directory, recursive = TRUE, showWarnings = FALSE)
+  list(enabled = TRUE, resume = isTRUE(cfg$checkpoint_resume), directory = directory,
+       signature = signature, provenance = provenance)
+}
+
+checkpoint_rng_state <- function() {
+  present <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+  list(kind = RNGkind(), present = present,
+       seed = if (present) get(".Random.seed", envir = .GlobalEnv, inherits = FALSE) else NULL)
+}
+
+restore_checkpoint_rng <- function(state) {
+  if (is.null(state)) return(invisible(NULL))
+  do.call(RNGkind, as.list(state$kind))
+  if (isTRUE(state$present)) {
+    assign(".Random.seed", state$seed, envir = .GlobalEnv)
+  } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+    rm(".Random.seed", envir = .GlobalEnv)
+  }
+  invisible(NULL)
+}
+
+checkpoint_table <- function(context, key, compute, required_columns,
+                             expected_rows = NULL, key_columns = NULL,
+                             validator = NULL, report = TRUE) {
+  if (is.null(context) || !isTRUE(context$enabled)) return(compute())
+  if (length(key) != 1L || !grepl("^[[:alnum:]_.-]+$", key)) stop("Invalid checkpoint key.")
+  path <- file.path(context$directory, paste0(key, ".rds"))
+  valid_table <- function(value) {
+    is.data.frame(value) && all(required_columns %in% names(value)) &&
+      (is.null(expected_rows) || nrow(value) == expected_rows) &&
+      (is.null(key_columns) || (all(key_columns %in% names(value)) &&
+                                !anyDuplicated(value[, key_columns, drop = FALSE]))) &&
+      (is.null(validator) || isTRUE(validator(value)))
+  }
+  valid_payload <- function(payload) {
+    is.list(payload) && identical(payload$schema, 1L) &&
+      identical(payload$signature, context$signature) && identical(payload$key, key) &&
+      isTRUE(payload$complete) && valid_table(payload$value) &&
+      is.list(payload$rng_state) && length(payload$rng_state$kind) >= 2L
+  }
+  if (isTRUE(context$resume) && file.exists(path)) {
+    payload <- tryCatch(readRDS(path), error = function(e) NULL)
+    if (isTRUE(tryCatch(valid_payload(payload), error = function(e) FALSE))) {
+      restore_checkpoint_rng(payload$rng_state)
+      if (isTRUE(report)) messagef("[checkpoint] Reusing %s", key)
+      return(payload$value)
+    }
+    if (isTRUE(report)) messagef("[checkpoint] Ignoring invalid checkpoint %s", key)
+  }
+  value <- compute()
+  if (!isTRUE(valid_table(value))) stop("Checkpoint result failed validation: ", key)
+  payload <- list(schema = 1L, signature = context$signature, key = key, complete = TRUE,
+                  value = value, rng_state = checkpoint_rng_state(), provenance = context$provenance)
+  dir.create(context$directory, recursive = TRUE, showWarnings = FALSE)
+  temporary <- tempfile(pattern = paste0(".", key, "_"), tmpdir = context$directory)
+  on.exit(unlink(temporary), add = TRUE)
+  saveRDS(payload, temporary, version = 2L)
+  verified <- tryCatch(readRDS(temporary), error = function(e) NULL)
+  if (!isTRUE(tryCatch(valid_payload(verified), error = function(e) FALSE))) {
+    stop("Checkpoint could not be verified after writing: ", key)
+  }
+  if (!file.rename(temporary, path)) stop("Could not atomically publish checkpoint: ", path)
+  value
+}
+
+limit_worker_threads <- function() {
+  configure_worker_threads()
   invisible(NULL)
 }
 
@@ -102,18 +220,23 @@ future_worker_count <- function() {
 load_setup_helpers <- function(cfg, root_dir) {
   setup_path <- normalise_path(cfg$setup_script, root_dir, must_work = TRUE)
   setup_env <- new.env(parent = globalenv())
+  if (!is.null(cfg$post_max_workers)) stop("post_max_workers is no longer supported; configure ncores_par and allow_reduced_workers explicitly.")
+  workers <- resolve_worker_count(cfg$ncores_par, allow_reduced = isTRUE(cfg$allow_reduced_workers))
+  setup_env$METHOD_ROOT_DIR <- root_dir
   setup_env$SETUP_CFG <- list(
     BAM_THREADS = cfg$bam_threads,
-    NCORES_PAR = cfg$ncores_par,
+    NCORES_PAR = workers,
+    ALLOW_REDUCED_WORKERS = isTRUE(cfg$allow_reduced_workers),
     OMP_THREADS = cfg$omp_threads,
     BLAS_THREADS = cfg$blas_threads,
+    FUTURE_GLOBALS_MAXSIZE = cfg$future_globals_maxsize,
     SET_ENV_THREADS = TRUE
   )
   source(setup_path, chdir = TRUE, local = setup_env)
+  if (!identical(future_worker_count(), as.integer(workers))) stop("The active worker count differs from the explicitly configured count.")
   setup_env$OUTPUTS_DIR <- cfg$out_dir
   setup_env$SAVE_IMAGES <- isTRUE(cfg$save_plots)
   
-  assign("FUTURE_LAPPLY", setup_env$FUTURE_LAPPLY, envir = environment(map_with_progress))
   invisible(list(
     nworkers = future_worker_count(),
     save_plot_gg = setup_env$save_plot_gg,
@@ -129,6 +252,8 @@ map_with_progress_worker <- function(x,
                                      p = function() NULL,
                                      progress_arg_name = NULL,
                                      progress_at_end = TRUE) {
+  limit_worker_threads()
+  future::plan(future::sequential)
   worker_dots <- dots
   if (!is.null(progress_arg_name)) {
     worker_dots[[progress_arg_name]] <- p
@@ -206,7 +331,7 @@ map_with_progress <- function(X,
     if (!is.null(future_globals)) {
       call_args$future.globals <- future_globals
     }
-    do.call(FUTURE_LAPPLY, call_args)
+    do.call(future.apply::future_lapply, call_args)
   }
   
   if (!show_progress) {
@@ -340,32 +465,8 @@ gower_dist <- function(Xdf, type_list, weights) {
   cluster::daisy(Xdf, metric = "gower", type = type_list, weights = weights)
 }
 
-two_nn_from_dist <- function(D, eps = .Machine$double.eps) {
-  M <- as.matrix(D)
-  if (nrow(M) < 2L) return(list(d1 = numeric(0), d2 = numeric(0)))
-  diag(M) <- Inf
-  negM <- -M
-  idx1 <- max.col(negM, ties.method = "first")
-  d1 <- M[cbind(seq_len(nrow(M)), idx1)]
-  negM[cbind(seq_len(nrow(M)), idx1)] <- -Inf
-  idx2 <- max.col(negM, ties.method = "first")
-  d2 <- M[cbind(seq_len(nrow(M)), idx2)]
-  d1 <- pmax(d1, eps)
-  d2 <- pmax(d2, d1 + eps)
-  list(d1 = d1, d2 = d2)
-}
-
 twonn_id_from_dist <- function(D, trim = 0.02) {
-  nn <- two_nn_from_dist(D)
-  r <- nn$d2 / nn$d1
-  r <- r[is.finite(r) & r > 1]
-  if (!length(r)) return(NA_real_)
-  lr <- sort(log(r))
-  k <- floor(trim * length(lr))
-  if (k > 0L && (2L * k) < length(lr)) {
-    lr <- lr[(k + 1L):(length(lr) - k)]
-  }
-  1 / mean(lr)
+  twonn_estimate(D, epsilon = 1e-8, trim = trim, preserve_positive_ties = FALSE)
 }
 
 make_ns_cache <- function(Xdf, type_list) {
@@ -575,47 +676,29 @@ spectral_effective_rank <- function(values) {
   exp(-sum(p * log(p)))
 }
 
-fit_component_solution <- function(X_std_all,
+fit_component_solution <- function(prepared,
                                    selected_items,
                                    item_weights,
                                    decomp_method = c("pca", "robpca"),
-                                   spectrum_rank = 10L) {
+                                   spectrum_rank = 10L,
+                                   seed = 42L) {
   decomp_method <- match.arg(decomp_method)
-  X_sel <- X_std_all[, selected_items, drop = FALSE]
-  w_sel <- item_weights[selected_items]
-  X_weighted <- sweep(X_sel, 2, sqrt(w_sel), "*")
-  rank_eff <- min(as.integer(spectrum_rank), ncol(X_weighted), nrow(X_weighted) - 1L)
-  if (rank_eff < 2L) stop("Need at least 2 components to fit the score map.")
-  if (identical(decomp_method, "pca")) {
-    fit <- prcomp(X_weighted, center = FALSE, scale. = FALSE, rank. = rank_eff)
-    pc_scores_2d <- fit$x[, 1:2, drop = FALSE]
-    spectrum <- fit$sdev[seq_len(rank_eff)]^2
-  } else {
-    fit <- rrcov::PcaHubert(
-      x = X_weighted,
-      k = rank_eff,
-      kmax = rank_eff,
-      scale = FALSE,
-      signflip = TRUE
-    )
-    pc_scores_2d <- fit@scores[, 1:2, drop = FALSE]
-    spectrum <- fit@eigenvalues[seq_len(rank_eff)]
-  }
-  colnames(pc_scores_2d) <- c("u1", "u2")
-  total_var <- sum(apply(X_weighted, 2, stats::var))
-  explained_variance_ratio <- spectrum / pmax(total_var, 1e-12)
-  item_component_correlations <- cor(X_std_all, pc_scores_2d, use = "pairwise.complete.obs")
-  item_component_correlations <- item_component_correlations[, 1:2, drop = FALSE]
-  rownames(item_component_correlations) <- colnames(X_std_all)
-  list(
+  fit <- fit_representation(
+    prepared = prepared,
     selected_items = selected_items,
-    weights = item_weights,
-    pc_scores_2d = pc_scores_2d,
-    spectrum = spectrum,
-    explained_variance_ratio = explained_variance_ratio,
-    spectral_effective_rank = spectral_effective_rank(spectrum),
-    item_component_correlations = item_component_correlations
+    item_weights = item_weights,
+    decomp_method = decomp_method,
+    rank = spectrum_rank,
+    seed = seed
   )
+  if (ncol(fit$pc_scores_2d) != 2L) stop("Need two components for the score map.")
+  colnames(fit$pc_scores_2d) <- c("u1", "u2")
+  fit$item_component_correlations <- stats::cor(
+    prepared$item_values, fit$pc_scores_2d, use = "pairwise.complete.obs"
+  )
+  colnames(fit$item_component_correlations) <- c("u1", "u2")
+  fit$spectral_effective_rank <- spectral_effective_rank(fit$spectrum)
+  fit
 }
 
 safe_cor <- function(x, y) {
@@ -650,38 +733,56 @@ quantile_or_na <- function(x, probs) {
   as.numeric(stats::quantile(x, probs = probs, na.rm = TRUE))
 }
 
-prepare_standardised_matrix <- function(X_raw) {
-  X_imp <- median_impute(X_raw)$data
-  X_std <- zscore_df(X_imp)
-  list(std = X_std)
+prepare_component_matrix <- function(X_raw, cache_covariance = TRUE, encoding = c("nominal", "numeric")) {
+  encoding <- match.arg(encoding)
+  X_items <- as.data.frame(X_raw, check.names = FALSE)
+  if (anyNA(X_items)) {
+    stop("Representation comparison requires the same complete respondents as the main fit.")
+  }
+  X_items[] <- lapply(X_items, function(x) {
+    if (is.factor(x) || is.character(x)) x <- suppressWarnings(as.numeric(as.character(x)))
+    if (!is.numeric(x) || any(!is.finite(x))) stop("Postprocessing expects finite scored item responses.")
+    as.numeric(x)
+  })
+  keep <- vapply(X_items, function(x) length(unique(x)) >= 2L, logical(1))
+  X_items <- X_items[, keep, drop = FALSE]
+  if (ncol(X_items) < 2L) stop("Need at least two nonconstant items.")
+  prepared <- prepare_representation(
+    X_items, nominal_items = if (encoding == "nominal") colnames(X_items) else character(), missing = "error",
+    cache_covariance = cache_covariance
+  )
+  prepared$item_values <- as.matrix(X_items)
+  storage.mode(prepared$item_values) <- "double"
+  prepared
 }
 
-fit_fixed_selection_from_prepared <- function(X_std_all,
+restrict_component_items <- function(prepared, items) {
+  prepared$item_values <- prepared$item_values[, items, drop = FALSE]
+  prepared
+}
+
+fit_fixed_selection_from_prepared <- function(prepared,
                                               selected_items,
                                               item_weights,
                                               decomp_method,
-                                              spectrum_rank) {
-  selected_available <- intersect(selected_items, colnames(X_std_all))
+                                              spectrum_rank,
+                                              seed = 42L) {
+  selected_available <- intersect(selected_items, colnames(prepared$item_values))
   if (length(selected_available) < 2L) {
-    stop("Need at least two available selected items to fit a fixed-selection score map.")
+    stop("Need at least two available selected items to fit a score map.")
   }
-  weight_vec <- item_weights
-  if (is.null(names(weight_vec))) {
-    names(weight_vec) <- colnames(X_std_all)[seq_along(weight_vec)]
+  if (is.null(names(item_weights)) ||
+      any(!selected_available %in% names(item_weights)) ||
+      any(!is.finite(item_weights[selected_available]) | item_weights[selected_available] <= 0)) {
+    stop("Every selected item must have an explicit finite positive weight.")
   }
-  missing_weights <- setdiff(selected_available, names(weight_vec))
-  if (length(missing_weights)) {
-    extra <- setNames(rep(1, length(missing_weights)), missing_weights)
-    weight_vec <- c(weight_vec, extra)
-  }
-  weight_vec <- weight_vec[selected_available]
-  weight_vec[!is.finite(weight_vec) | weight_vec <= 0] <- 1
   fit_component_solution(
-    X_std_all = X_std_all,
+    prepared = prepared,
     selected_items = selected_available,
-    item_weights = weight_vec,
+    item_weights = item_weights,
     decomp_method = decomp_method,
-    spectrum_rank = spectrum_rank
+    spectrum_rank = spectrum_rank,
+    seed = seed
   )
 }
 
@@ -774,8 +875,7 @@ cv_r2_for_scale <- function(y, pc_scores_2d, cv_folds, seed) {
   ok <- complete.cases(y, pc_scores_2d)
   if (sum(ok) < max(30L, cv_folds * 5L)) return(NA_real_)
   yy <- as.numeric(y[ok])
-  UU <- as.data.frame(pc_scores_2d[ok, , drop = FALSE])
-  dat <- data.frame(y = yy, UU)
+  dat <- data.frame(y = yy, u1 = pc_scores_2d[ok, 1L], u2 = pc_scores_2d[ok, 2L])
   fold_id <- make_cv_folds(length(yy), cv_folds, seed)
   pred <- rep(NA_real_, length(yy))
   for (f in seq_len(cv_folds)) {
@@ -787,7 +887,7 @@ cv_r2_for_scale <- function(y, pc_scores_2d, cv_folds, seed) {
   mse <- mean((yy - pred)^2)
   var_y <- stats::var(yy)
   if (!is.finite(var_y) || var_y <= 1e-12) return(NA_real_)
-  max(0, 1 - mse / var_y)
+  1 - mse / var_y
 }
 
 scale_regression_vectors <- function(scale_scores, pc_scores_2d) {
@@ -881,14 +981,18 @@ align_fit_to_reference <- function(fit, reference_item_component_correlations) {
   if (length(common_items) < 2L) {
     stop("Need at least two common items to align fit ", fit$method)
   }
-  Q <- orthogonal_procrustes(
-    reference_item_component_correlations[common_items, , drop = FALSE],
-    fit$item_component_correlations[common_items, , drop = FALSE]
-  )
+  signs <- vapply(seq_len(2L), function(j) {
+    r <- safe_cor(reference_item_component_correlations[common_items, j],
+                  fit$item_component_correlations[common_items, j])
+    if (is.finite(r) && r < 0) -1 else 1
+  }, numeric(1))
+  Q <- diag(signs, nrow = 2L)
   fit$pc_scores_2d <- fit$pc_scores_2d %*% Q
   fit$item_component_correlations <- fit$item_component_correlations %*% Q
   colnames(fit$pc_scores_2d) <- c("u1", "u2")
   colnames(fit$item_component_correlations) <- c("u1", "u2")
+  if (!is.null(fit$scores)) fit$scores[, 1:2] <- fit$scores[, 1:2, drop = FALSE] %*% Q
+  if (!is.null(fit$loadings)) fit$loadings[, 1:2] <- fit$loadings[, 1:2, drop = FALSE] %*% Q
   fit$rotation <- Q
   fit
 }
@@ -991,7 +1095,7 @@ optimise_split_half_side_opt_list <- function(X_raw,
   out
 }
 
-fit_id_guided_from_compact_opt_list <- function(X_std_all,
+fit_id_guided_from_compact_opt_list <- function(prepared,
                                                 decomp_method,
                                                 cfg,
                                                 opt_list) {
@@ -999,27 +1103,28 @@ fit_id_guided_from_compact_opt_list <- function(X_std_all,
   
   if (length(opt_list) > 1L) {
     combined <- combine_multi_run_weights(opt_list, cfg)
-    selected_items <- intersect(combined$selected_items, colnames(X_std_all))
-    weights <- setNames(rep(0, ncol(X_std_all)), colnames(X_std_all))
-    nm <- intersect(names(combined$weights), colnames(X_std_all))
+    selected_items <- intersect(combined$selected_items, colnames(prepared$item_values))
+    weights <- setNames(rep(0, ncol(prepared$item_values)), colnames(prepared$item_values))
+    nm <- intersect(names(combined$weights), colnames(prepared$item_values))
     weights[nm] <- combined$weights[nm]
     multi_run_summary <- NULL
   } else {
     opt <- opt_list[[1L]]
     selected <- knee_select_items(opt$weights, w_min = cfg$optimisation_w_min)
-    selected_items <- intersect(selected$survivors, colnames(X_std_all))
-    weights <- setNames(rep(cfg$optimisation_w_min, ncol(X_std_all)), colnames(X_std_all))
-    nm <- intersect(names(opt$weights), colnames(X_std_all))
+    selected_items <- intersect(selected$survivors, colnames(prepared$item_values))
+    weights <- setNames(rep(cfg$optimisation_w_min, ncol(prepared$item_values)), colnames(prepared$item_values))
+    nm <- intersect(names(opt$weights), colnames(prepared$item_values))
     weights[nm] <- opt$weights[nm]
     multi_run_summary <- NULL
   }
   
   fit <- fit_component_solution(
-    X_std_all = X_std_all,
+    prepared = prepared,
     selected_items = selected_items,
     item_weights = weights,
     decomp_method = decomp_method,
-    spectrum_rank = cfg$spectrum_rank
+    spectrum_rank = cfg$spectrum_rank,
+    seed = cfg$seed
   )
   fit$history <- tibble::tibble(
     iter = integer(),
@@ -1034,7 +1139,7 @@ fit_id_guided_from_compact_opt_list <- function(X_std_all,
   fit
 }
 
-split_half_id_guided_full_refit_worker <- function(task,
+compute_split_half_id_guided_full_refit_worker <- function(task,
                                                    decomp_method,
                                                    worker_cfg,
                                                    X_raw = NULL,
@@ -1049,12 +1154,12 @@ split_half_id_guided_full_refit_worker <- function(task,
     scale_scores <- dat$scale_scores
   }
   
-  prep_a <- prepare_standardised_matrix(X_raw[task$idx_a, , drop = FALSE])
-  prep_b <- prepare_standardised_matrix(X_raw[task$idx_b, , drop = FALSE])
-  common_items <- intersect(colnames(prep_a$std), colnames(prep_b$std))
+  prep_a <- prepare_component_matrix(X_raw[task$idx_a, , drop = FALSE], cache_covariance = identical(decomp_method, "pca"), encoding = worker_cfg$representation_encoding %||% "nominal")
+  prep_b <- prepare_component_matrix(X_raw[task$idx_b, , drop = FALSE], cache_covariance = identical(decomp_method, "pca"), encoding = worker_cfg$representation_encoding %||% "nominal")
+  common_items <- intersect(colnames(prep_a$item_values), colnames(prep_b$item_values))
   
-  Xa_std <- prep_a$std[, common_items, drop = FALSE]
-  Xb_std <- prep_b$std[, common_items, drop = FALSE]
+  Xa_prepared <- restrict_component_items(prep_a, common_items)
+  Xb_prepared <- restrict_component_items(prep_b, common_items)
   
   opt_a <- tryCatch(
     optimise_split_half_side_opt_list(
@@ -1081,7 +1186,7 @@ split_half_id_guided_full_refit_worker <- function(task,
   
   fit_a <- if (is.null(opt_a)) NULL else tryCatch(
     fit_id_guided_from_compact_opt_list(
-      X_std_all = Xa_std,
+      prepared = Xa_prepared,
       decomp_method = decomp_method,
       cfg = worker_cfg,
       opt_list = opt_a
@@ -1090,7 +1195,7 @@ split_half_id_guided_full_refit_worker <- function(task,
   )
   fit_b <- if (is.null(opt_b)) NULL else tryCatch(
     fit_id_guided_from_compact_opt_list(
-      X_std_all = Xb_std,
+      prepared = Xb_prepared,
       decomp_method = decomp_method,
       cfg = worker_cfg,
       opt_list = opt_b
@@ -1115,7 +1220,7 @@ split_half_id_guided_full_refit_worker <- function(task,
 }
 
 fit_one_method <- function(X_raw,
-                           X_std_all,
+                           prepared,
                            weighting_mode,
                            decomp_method,
                            cfg) {
@@ -1158,7 +1263,7 @@ fit_one_method <- function(X_raw,
       opt <- opt_list[[1L]]
       combined <- combine_multi_run_weights(opt_list, cfg)
       selected_items <- combined$selected_items
-      weights <- setNames(rep(0, ncol(X_std_all)), colnames(X_std_all))
+      weights <- setNames(rep(0, ncol(prepared$item_values)), colnames(prepared$item_values))
       weights[names(combined$weights)] <- combined$weights
       history <- opt$history
       multi_run_summary <- combined
@@ -1166,23 +1271,24 @@ fit_one_method <- function(X_raw,
       opt <- opt_list[[1L]]
       selected <- knee_select_items(opt$weights, w_min = cfg$optimisation_w_min)
       selected_items <- selected$survivors
-      weights <- setNames(rep(cfg$optimisation_w_min, ncol(X_std_all)), colnames(X_std_all))
+      weights <- setNames(rep(cfg$optimisation_w_min, ncol(prepared$item_values)), colnames(prepared$item_values))
       weights[names(opt$weights)] <- opt$weights
       history <- opt$history
       multi_run_summary <- NULL
     }
   } else {
-    selected_items <- colnames(X_std_all)
-    weights <- setNames(rep(1, ncol(X_std_all)), colnames(X_std_all))
+    selected_items <- colnames(prepared$item_values)
+    weights <- setNames(rep(1, ncol(prepared$item_values)), colnames(prepared$item_values))
     history <- tibble::tibble(iter = 0L, twonn_id = NA_real_, changed = "UNIFORM", weight = NA_real_)
     multi_run_summary <- NULL
   }
   fit <- fit_component_solution(
-    X_std_all = X_std_all,
+    prepared = prepared,
     selected_items = selected_items,
     item_weights = weights,
     decomp_method = decomp_method,
-    spectrum_rank = cfg$spectrum_rank
+    spectrum_rank = cfg$spectrum_rank,
+    seed = cfg$seed
   )
   fit$history <- history
   fit$weighting_mode <- weighting_mode
@@ -1208,7 +1314,7 @@ leave_one_scale_out_prediction_worker <- function(j,
                                                   reference_weights,
                                                   scale_scores,
                                                   scale_items_by_name,
-                                                  X_std_all,
+                                                  prepared,
                                                   available_items,
                                                   uniform_weights,
                                                   spectrum_rank,
@@ -1226,11 +1332,12 @@ leave_one_scale_out_prediction_worker <- function(j,
   
   fit_loso <- tryCatch(
     fit_fixed_selection_from_prepared(
-      X_std_all = X_std_all,
+      prepared = prepared,
       selected_items = selected_items,
       item_weights = item_weights,
       decomp_method = decomp_method,
-      spectrum_rank = spectrum_rank
+      spectrum_rank = spectrum_rank,
+      seed = seed
     ),
     error = function(e) NULL
   )
@@ -1276,7 +1383,7 @@ empty_stability_row <- function(rep,
   out
 }
 
-split_half_full_pipeline_refit_worker <- function(b,
+compute_split_half_full_pipeline_refit_worker <- function(b,
                                                   weighting_mode,
                                                   decomp_method,
                                                   worker_cfg,
@@ -1295,23 +1402,23 @@ split_half_full_pipeline_refit_worker <- function(b,
   Xa_raw <- b$Xa_raw
   Xb_raw <- b$Xb_raw
   
-  prep_a <- prepare_standardised_matrix(Xa_raw)
-  prep_b <- prepare_standardised_matrix(Xb_raw)
+  prep_a <- prepare_component_matrix(Xa_raw, cache_covariance = identical(decomp_method, "pca"), encoding = worker_cfg$representation_encoding %||% "nominal")
+  prep_b <- prepare_component_matrix(Xb_raw, cache_covariance = identical(decomp_method, "pca"), encoding = worker_cfg$representation_encoding %||% "nominal")
   
-  common_items <- intersect(colnames(prep_a$std), colnames(prep_b$std))
+  common_items <- intersect(colnames(prep_a$item_values), colnames(prep_b$item_values))
   
   Xa_raw <- Xa_raw[, common_items, drop = FALSE]
   Xb_raw <- Xb_raw[, common_items, drop = FALSE]
-  Xa_std <- prep_a$std[, common_items, drop = FALSE]
-  Xb_std <- prep_b$std[, common_items, drop = FALSE]
+  Xa_prepared <- restrict_component_items(prep_a, common_items)
+  Xb_prepared <- restrict_component_items(prep_b, common_items)
   
   fit_a <- tryCatch(
-    fit_one_method(Xa_raw, Xa_std, weighting_mode, decomp_method, worker_cfg),
+    fit_one_method(Xa_raw, Xa_prepared, weighting_mode, decomp_method, worker_cfg),
     error = function(e) NULL
   )
   
   fit_b <- tryCatch(
-    fit_one_method(Xb_raw, Xb_std, weighting_mode, decomp_method, worker_cfg),
+    fit_one_method(Xb_raw, Xb_prepared, weighting_mode, decomp_method, worker_cfg),
     error = function(e) NULL
   )
   
@@ -1332,7 +1439,7 @@ split_half_full_pipeline_refit_worker <- function(b,
   dplyr::bind_cols(tibble::tibble(rep = b$rep), geom_metrics, sel_metrics)
 }
 
-split_half_fixed_selection_worker <- function(b,
+compute_split_half_fixed_selection_worker <- function(b,
                                               fixed_items,
                                               fixed_weights,
                                               decomp_method,
@@ -1349,32 +1456,34 @@ split_half_fixed_selection_worker <- function(b,
     data_cache_path = data_cache_path
   )
   
-  prep_a <- prepare_standardised_matrix(b$Xa_raw)
-  prep_b <- prepare_standardised_matrix(b$Xb_raw)
+  prep_a <- prepare_component_matrix(b$Xa_raw, cache_covariance = identical(decomp_method, "pca"), encoding = worker_cfg$representation_encoding %||% "nominal")
+  prep_b <- prepare_component_matrix(b$Xb_raw, cache_covariance = identical(decomp_method, "pca"), encoding = worker_cfg$representation_encoding %||% "nominal")
   
   common_selected <- intersect(
     fixed_items,
-    intersect(colnames(prep_a$std), colnames(prep_b$std))
+    intersect(colnames(prep_a$item_values), colnames(prep_b$item_values))
   )
   
   fit_a <- tryCatch(
     fit_fixed_selection_from_prepared(
-      X_std_all = prep_a$std,
+      prepared = prep_a,
       selected_items = common_selected,
       item_weights = fixed_weights,
       decomp_method = decomp_method,
-      spectrum_rank = worker_cfg$spectrum_rank
+      spectrum_rank = worker_cfg$spectrum_rank,
+      seed = worker_cfg$seed
     ),
     error = function(e) NULL
   )
   
   fit_b <- tryCatch(
     fit_fixed_selection_from_prepared(
-      X_std_all = prep_b$std,
+      prepared = prep_b,
       selected_items = common_selected,
       item_weights = fixed_weights,
       decomp_method = decomp_method,
-      spectrum_rank = worker_cfg$spectrum_rank
+      spectrum_rank = worker_cfg$spectrum_rank,
+      seed = worker_cfg$seed
     ),
     error = function(e) NULL
   )
@@ -1399,6 +1508,48 @@ split_half_fixed_selection_worker <- function(b,
     tibble::tibble(rep = b$rep, n_fixed_items_used = length(common_selected)),
     geom_metrics
   )
+}
+
+checkpoint_stability_task <- function(task, method, kind, worker_cfg, compute, progress_fun = NULL) {
+  on.exit(invisible(gc()), add = TRUE)
+  computed <- FALSE
+  columns <- c("rep", "axis_corr_mean", "item_rmse", "scale_regression_vector_cosine", "n_anchor_items")
+  if (identical(kind, "full_refit")) columns <- c(columns, "selection_jaccard", "aligned_weight_correlation")
+  else columns <- c(columns, "n_fixed_items_used")
+  value <- checkpoint_table(worker_cfg$.checkpoint_context,
+    paste(kind, method, task$rep, sep = "__"),
+    compute = function() {
+      computed <<- TRUE
+      compute()
+    }, required_columns = columns, expected_rows = 1L,
+    validator = function(x) identical(as.integer(x$rep), as.integer(task$rep)), report = FALSE)
+  if (!computed && is.function(progress_fun)) {
+    for (i in seq_len(2L * worker_cfg$optimisation_multi_runs)) progress_fun()
+  }
+  value
+}
+
+split_half_id_guided_full_refit_worker <- function(task, decomp_method, worker_cfg,
+                                                   X_raw = NULL, scale_scores = NULL,
+                                                   data_cache_path = NULL, progress_fun = NULL) {
+  checkpoint_stability_task(task, method_label("id_guided", decomp_method), "full_refit", worker_cfg,
+    compute = function() compute_split_half_id_guided_full_refit_worker(task, decomp_method, worker_cfg,
+      X_raw, scale_scores, data_cache_path, progress_fun), progress_fun = progress_fun)
+}
+
+split_half_full_pipeline_refit_worker <- function(b, weighting_mode, decomp_method, worker_cfg,
+                                                 X_raw = NULL, scale_scores = NULL, data_cache_path = NULL) {
+  checkpoint_stability_task(b, method_label(weighting_mode, decomp_method), "full_refit", worker_cfg,
+    compute = function() compute_split_half_full_pipeline_refit_worker(b, weighting_mode, decomp_method,
+      worker_cfg, X_raw, scale_scores, data_cache_path))
+}
+
+split_half_fixed_selection_worker <- function(b, fixed_items, fixed_weights, decomp_method, worker_cfg,
+                                             X_raw = NULL, scale_scores = NULL, data_cache_path = NULL) {
+  fingerprint <- checkpoint_fingerprint(list(items = fixed_items, weights = fixed_weights))
+  checkpoint_stability_task(b, paste(decomp_method, fingerprint, sep = "__"), "fixed_selection", worker_cfg,
+    compute = function() compute_split_half_fixed_selection_worker(b, fixed_items, fixed_weights,
+      decomp_method, worker_cfg, X_raw, scale_scores, data_cache_path))
 }
 
 build_split_half_tasks <- function(X_raw, scale_scores, reps, half_n, seed) {
@@ -1474,7 +1625,38 @@ matched_random_subset_baseline_worker <- function(task,
                                                   target_method,
                                                   target_decomp_method,
                                                   scale_scores,
-                                                  X_std_all,
+                                                  prepared,
+                                                  uniform_weights,
+                                                  worker_cfg) {
+  context <- if (isTRUE(worker_cfg$checkpoint_baseline_tasks)) worker_cfg$.checkpoint_context else NULL
+  key <- paste("baseline", target_method, task$subset_mode[[1L]], task$rep[[1L]], sep = "__")
+  checkpoint_table(
+    context, key,
+    compute = function() compute_matched_random_subset_baseline_worker(
+      task, item_pool, scale_key, target_items, target_method, target_decomp_method,
+      scale_scores, prepared, uniform_weights, worker_cfg
+    ),
+    required_columns = c("target_method", "subset_mode", "rep", "n_items_selected",
+                         "pc12_explained_variance_ratio", "cv_r2_scale_prediction_mean"),
+    expected_rows = 1L,
+    validator = function(value) {
+      identical(as.character(value$target_method), as.character(target_method)) &&
+        identical(as.character(value$subset_mode), as.character(task$subset_mode[[1L]])) &&
+        identical(as.integer(value$rep), as.integer(task$rep[[1L]])) &&
+        identical(as.integer(value$n_items_selected), as.integer(length(target_items)))
+    },
+    report = FALSE
+  )
+}
+
+compute_matched_random_subset_baseline_worker <- function(task,
+                                                  item_pool,
+                                                  scale_key,
+                                                  target_items,
+                                                  target_method,
+                                                  target_decomp_method,
+                                                  scale_scores,
+                                                  prepared,
                                                   uniform_weights,
                                                   worker_cfg) {
   mode <- task$subset_mode[[1]]
@@ -1489,11 +1671,12 @@ matched_random_subset_baseline_worker <- function(task,
   )
   fit_baseline <- tryCatch(
     fit_fixed_selection_from_prepared(
-      X_std_all = X_std_all,
+      prepared = prepared,
       selected_items = subset_items,
       item_weights = uniform_weights,
       decomp_method = target_decomp_method,
-      spectrum_rank = worker_cfg$spectrum_rank
+      spectrum_rank = worker_cfg$spectrum_rank,
+      seed = worker_cfg$seed
     ),
     error = function(e) NULL
   )
@@ -1705,9 +1888,9 @@ leave_one_scale_out_prediction_for_method <- function(fit_reference,
                                                       show_progress = TRUE,
                                                       parallel = TRUE) {
   if (is.null(prep)) {
-    prep <- prepare_standardised_matrix(X_raw)
+    prep <- prepare_component_matrix(X_raw, encoding = cfg$representation_encoding %||% "nominal")
   }
-  available_items <- colnames(prep$std)
+  available_items <- colnames(prep$item_values)
   uniform_weights <- setNames(rep(1, length(available_items)), available_items)
   scale_items_by_name <- split(scale_key$item_id, scale_key$scale_name)
   
@@ -1722,7 +1905,7 @@ leave_one_scale_out_prediction_for_method <- function(fit_reference,
     reference_weights = fit_reference$weights,
     scale_scores = scale_scores,
     scale_items_by_name = scale_items_by_name,
-    X_std_all = prep$std,
+    prepared = prep,
     available_items = available_items,
     uniform_weights = uniform_weights,
     spectrum_rank = cfg$spectrum_rank,
@@ -1782,10 +1965,10 @@ matched_random_subset_baseline <- function(X_raw,
                                            parallel = TRUE) {
   limit_worker_threads()
   if (is.null(prep)) {
-    prep <- prepare_standardised_matrix(X_raw)
+    prep <- prepare_component_matrix(X_raw, encoding = cfg$representation_encoding %||% "nominal")
   }
   cfg_worker <- cfg
-  item_pool <- colnames(prep$std)
+  item_pool <- colnames(prep$item_values)
   uniform_weights <- setNames(rep(1, length(item_pool)), item_pool)
   target_items <- intersect(target_fit$selected_items, item_pool)
   target_n <- length(target_items)
@@ -1809,7 +1992,7 @@ matched_random_subset_baseline <- function(X_raw,
     target_method = target_fit$method,
     target_decomp_method = target_fit$decomp_method,
     scale_scores = scale_scores,
-    X_std_all = prep$std,
+    prepared = prep,
     uniform_weights = uniform_weights,
     worker_cfg = cfg_worker,
     show_progress = show_progress,
@@ -2004,14 +2187,18 @@ load_fit_bundle <- function(path, weighting_mode, decomp_method) {
   }
   pc_scores_2d <- as.matrix(bundle$pc_scores_2d)
   if (ncol(pc_scores_2d) != 2L) stop("Expected two score columns in bundle: ", path)
+  ids <- as.character(bundle$participant_id)
+  if (length(ids) != nrow(pc_scores_2d) || anyNA(ids) || any(!nzchar(ids)) || anyDuplicated(ids)) {
+    stop("Bundle participant IDs must uniquely identify every score row: ", path)
+  }
+  if (!is.null(rownames(pc_scores_2d)) && !identical(rownames(pc_scores_2d), ids)) {
+    stop("Bundle participant IDs and score-row order disagree: ", path)
+  }
   colnames(pc_scores_2d) <- c("u1", "u2")
   item_component_correlations <- as.matrix(bundle$item_component_correlations)
   colnames(item_component_correlations) <- c("u1", "u2")
   spectrum <- as.numeric(bundle$spectrum)
   explained_variance_ratio <- as.numeric(bundle$explained_variance_ratio)
-  if (!length(explained_variance_ratio) && length(spectrum)) {
-    explained_variance_ratio <- spectrum / pmax(sum(spectrum), 1e-12)
-  }
   stability_path <- file.path(dirname(path), "gower_survivor_stability.csv")
   selection_stability <- NULL
   if (file.exists(stability_path)) {
@@ -2024,13 +2211,27 @@ load_fit_bundle <- function(path, weighting_mode, decomp_method) {
       selection_stability <- dplyr::rename(selection_stability, item_id = var)
     }
   }
-  list(
+  fit <- list(
     participant_id = as.character(bundle$participant_id),
+    source_row = bundle$source_row,
     selected_items = as.character(bundle$selected_items),
     weights = bundle$weights,
     pc_scores_2d = pc_scores_2d,
     spectrum = spectrum,
     explained_variance_ratio = explained_variance_ratio,
+    total_variance = bundle$total_variance,
+    robust_eigenvalues = bundle$robust_eigenvalues,
+    model_eigenvalues = bundle$model_eigenvalues,
+    robust_configuration = bundle$robust_configuration %||% bundle$representation$robust_configuration,
+    encoding_version = bundle$encoding_version,
+    input_encoding = bundle$input_encoding,
+    variance_definition = bundle$variance_definition,
+    rank = bundle$rank,
+    rank_limited = bundle$rank_limited,
+    preprocess = bundle$preprocess,
+    loadings = bundle$loadings,
+    component_center = bundle$component_center,
+    encoded_weights = bundle$encoded_weights,
     spectral_effective_rank = spectral_effective_rank(spectrum),
     item_component_correlations = item_component_correlations,
     selection_stability = selection_stability,
@@ -2038,33 +2239,78 @@ load_fit_bundle <- function(path, weighting_mode, decomp_method) {
     decomp_method = decomp_method,
     method = method_label(weighting_mode, decomp_method)
   )
+  validate_representation_bundle(fit)
+  fit
 }
 
-refresh_spectral_summary <- function(fit_reference, X_raw, cfg, prep = NULL) {
-  if (is.null(prep)) {
-    prep <- prepare_standardised_matrix(X_raw)
+validate_representation_bundle <- function(fit, requested_rank = NULL, expected_encoding = NULL, X_raw = NULL) {
+  if (is.null(fit$preprocess) || is.null(fit$encoding_version) ||
+      !identical(fit$variance_definition, "empirical_projected_variance")) {
+    stop("Legacy or incompatible representation bundle: regenerate the main fits with the shared representation.")
   }
-  spectral_fit <- tryCatch(
-    fit_fixed_selection_from_prepared(
-      X_std_all = prep$std,
-      selected_items = fit_reference$selected_items,
-      item_weights = fit_reference$weights,
-      decomp_method = fit_reference$decomp_method,
-      spectrum_rank = cfg$spectrum_rank
-    ),
-    error = function(e) NULL
-  )
-  
-  if (is.null(spectral_fit)) return(fit_reference)
-  
-  fit_reference$spectrum <- spectral_fit$spectrum
-  fit_reference$explained_variance_ratio <- spectral_fit$explained_variance_ratio
-  fit_reference$spectral_effective_rank <- spectral_fit$spectral_effective_rank
-  fit_reference
+  actual_encoding <- representation_encoding_version(fit$preprocess)
+  if (!identical(fit$encoding_version, actual_encoding) || !identical(fit$input_encoding, actual_encoding)) {
+    stop("Representation encoding metadata disagrees with the fitted item types.")
+  }
+  if (!is.null(expected_encoding)) {
+    expected <- switch(expected_encoding, nominal = "nominal_full_v1", numeric = "numeric_scored_v1",
+                       stop("Unknown postprocessing representation encoding."))
+    if (!identical(actual_encoding, expected)) stop("The configured representation encoding differs from the saved main fit.")
+  }
+  if (length(fit$total_variance) != 1L || !is.finite(fit$total_variance) || fit$total_variance <= 0 ||
+      length(fit$spectrum) < 2L || length(fit$explained_variance_ratio) != length(fit$spectrum) ||
+      any(!is.finite(fit$spectrum)) || any(fit$spectrum < 0)) {
+    stop("Invalid representation variance metadata.")
+  }
+  if (!isTRUE(all.equal(as.numeric(fit$explained_variance_ratio),
+                        as.numeric(fit$spectrum / fit$total_variance), tolerance = 1e-8))) {
+    stop("Representation spectrum and variance ratios disagree.")
+  }
+  observed <- apply(fit$pc_scores_2d, 2L, stats::var)
+  if (!isTRUE(all.equal(as.numeric(observed), as.numeric(fit$spectrum[1:2]), tolerance = 1e-7))) {
+    stop("Representation coordinates and their reported variance disagree.")
+  }
+  if (!is.null(requested_rank) && length(fit$spectrum) < requested_rank && !isTRUE(fit$rank_limited)) {
+    stop("Bundle spectrum is shorter than the requested comparison rank; regenerate the main fit at that rank.")
+  }
+  if (!is.null(X_raw)) {
+    ids <- fit$participant_id %||% rownames(fit$pc_scores_2d)
+    if (!identical(rownames(X_raw), ids)) stop("Raw response rows and representation participant IDs disagree.")
+    projected <- apply_representation(fit, X_raw)
+    if (!isTRUE(all.equal(unname(projected[, 1:2, drop = FALSE]), unname(fit$pc_scores_2d), tolerance = 1e-7))) {
+      stop("Raw responses and frozen representation do not reproduce the saved coordinates.")
+    }
+    if (!isTRUE(all.equal(as.numeric(apply(projected, 2L, stats::var)), as.numeric(fit$spectrum), tolerance = 1e-7))) {
+      stop("Raw responses and frozen representation do not reproduce the saved spectrum.")
+    }
+  }
+  invisible(fit)
+}
+
+fit_response_rows <- function(raw_ids, fit) {
+  raw_ids <- as.character(raw_ids)
+  ids <- fit$participant_id
+  index <- fit$source_row
+  if (is.null(index)) {
+    if (anyDuplicated(raw_ids[!is.na(raw_ids) & nzchar(raw_ids)])) {
+      stop("Duplicate raw participant IDs require source-row indices. Regenerate the main fit bundles.")
+    }
+    index <- match(ids, raw_ids)
+  }
+  if (!is.numeric(index) || length(index) != length(ids) || any(!is.finite(index)) ||
+      any(index != floor(index) | index < 1L | index > length(raw_ids)) || anyDuplicated(index)) {
+    stop("Invalid source-row indices for the saved participants.")
+  }
+  matched_ids <- raw_ids[index]
+  if (anyNA(matched_ids) || any(!nzchar(matched_ids)) || !identical(make.unique(matched_ids), ids)) {
+    stop("Raw participant IDs and saved source-row indices disagree.")
+  }
+  as.integer(index)
 }
 
 run_method_sensitivity_summary <- function(cfg = default_method_sensitivity_cfg) {
   cfg <- utils::modifyList(default_method_sensitivity_cfg, cfg)
+  cfg$representation_encoding <- match.arg(cfg$representation_encoding, c("nominal", "numeric"))
   root_dir <- cfg$root_dir %||% infer_root_dir()
   cfg$data_path <- normalise_path(cfg$data_path, root_dir, must_work = TRUE)
   cfg$qbank_path <- normalise_path(cfg$qbank_path, root_dir, must_work = TRUE)
@@ -2073,10 +2319,7 @@ run_method_sensitivity_summary <- function(cfg = default_method_sensitivity_cfg)
   cfg$out_dir <- normalise_path(cfg$out_dir, root_dir, must_work = FALSE)
   
   dir.create(cfg$out_dir, recursive = TRUE, showWarnings = FALSE)
-  set.seed(cfg$seed)
-  setup_helpers <- load_setup_helpers(cfg, root_dir)
-  limit_worker_threads()
-  messagef("[method_sensitivity_summary] workers=%d", setup_helpers$nworkers)
+  configure_worker_threads(blas_threads = cfg$blas_threads, omp_threads = cfg$omp_threads)
   
   messagef("Reading data from %s", cfg$data_path)
   raw_df <- readr::read_csv2(cfg$data_path, show_col_types = FALSE)
@@ -2115,39 +2358,61 @@ run_method_sensitivity_summary <- function(cfg = default_method_sensitivity_cfg)
   }
   
   participant_id <- fits[[1L]]$participant_id
+  response_rows <- fit_response_rows(raw_df$participant_id, fits[[1L]])
   for (nm in names(fits)) {
-    if (!identical(fits[[nm]]$participant_id, participant_id)) {
-      stop("Participant IDs differ across runs; cannot compare fits directly.")
+    if (!identical(fits[[nm]]$participant_id, participant_id) ||
+        !identical(fit_response_rows(raw_df$participant_id, fits[[nm]]), response_rows)) {
+      stop("Participant rows differ across runs; cannot compare fits directly.")
     }
   }
   
-  X_raw <- raw_df |>
+  X_raw <- raw_df[response_rows, , drop = FALSE] |>
     dplyr::select(tidyselect::all_of(item_cols)) |>
     dplyr::mutate(dplyr::across(dplyr::everything(), ~ {
-      x <- as.numeric(.x)
+      x <- representation_numeric_values(.x)
       x[x == 0] <- NA_real_
       x
     })) |>
     as.data.frame(check.names = FALSE)
-  rownames(X_raw) <- make.unique(as.character(raw_df$participant_id))
-  
-  missing_ids <- setdiff(participant_id, rownames(X_raw))
-  if (length(missing_ids)) {
-    stop("Some fit participants were not found in raw data: ", paste(head(missing_ids, 5L), collapse = ", "))
-  }
-  X_raw <- X_raw[participant_id, item_cols, drop = FALSE]
+  rownames(X_raw) <- participant_id
   scale_scores <- score_scales(X_raw, scale_key, min_completion_prop = cfg$min_scale_completion_prop)
-  prep_full <- prepare_standardised_matrix(X_raw)
+  prep_full <- prepare_component_matrix(X_raw, encoding = cfg$representation_encoding)
   
+  for (nm in names(fits)) {
+    validate_representation_bundle(fits[[nm]], requested_rank = cfg$spectrum_rank,
+                                   expected_encoding = cfg$representation_encoding, X_raw = X_raw)
+    fits[[nm]]$item_component_correlations <- stats::cor(
+      prep_full$item_values, fits[[nm]]$pc_scores_2d, use = "pairwise.complete.obs"
+    )
+    colnames(fits[[nm]]$item_component_correlations) <- c("u1", "u2")
+  }
+
+  previous_plan <- future::plan("list")
+  on.exit(future::plan(previous_plan), add = TRUE)
+  setup_helpers <- load_setup_helpers(cfg, root_dir)
+  set.seed(cfg$seed)
+  messagef("[method_sensitivity_summary] workers=%d", setup_helpers$nworkers)
+
+  cfg$.checkpoint_context <- make_post_checkpoint_context(
+    cfg,
+    source_paths = c(
+      file.path(root_dir, "tools", "post_method_sensitivity_16pf.R"),
+      file.path(root_dir, "tools", "representation_core.R"),
+      file.path(root_dir, "tools", "twonn_core.R"),
+      file.path(root_dir, "tools", "runtime_resources.R"),
+      file.path(root_dir, "tools", "gower_optimizer_core.R"),
+      file.path(root_dir, "1_dimension_psychometric.R"),
+      cfg$setup_script
+    ),
+    input_paths = c(cfg$data_path, cfg$qbank_path, cfg$scale_spec_path,
+                    file.path(cfg$out_dir, method_specs$run_dir, "method_sensitivity_fit_bundle.rds"))
+  )
+
   quality_df <- tibble::tibble(
     step = c("raw_rows", "dimension_psychometric_rows"),
     n = c(nrow(raw_df), length(participant_id))
   )
   write_csv(quality_df, file.path(cfg$out_dir, "qc_row_counts.csv"))
-  
-  for (nm in names(fits)) {
-    fits[[nm]] <- refresh_spectral_summary(fits[[nm]], X_raw, cfg, prep = prep_full)
-  }
   
   reference_method <- if ("robpca_id_guided" %in% names(fits)) "robpca_id_guided" else names(fits)[[1L]]
   reference_item_component_correlations <- fits[[reference_method]]$item_component_correlations
@@ -2159,7 +2424,10 @@ run_method_sensitivity_summary <- function(cfg = default_method_sensitivity_cfg)
     tibble::tibble(
       method = fit$method,
       component = seq_along(fit$spectrum),
-      eigenvalue = fit$spectrum,
+      projected_variance = fit$spectrum,
+      model_eigenvalue = fit$model_eigenvalues,
+      robust_eigenvalue = if (length(fit$robust_eigenvalues)) fit$robust_eigenvalues else rep(NA_real_, length(fit$spectrum)),
+      variance_definition = fit$variance_definition,
       explained_variance_ratio = fit$explained_variance_ratio
     )
   }))
@@ -2241,6 +2509,7 @@ run_method_sensitivity_summary <- function(cfg = default_method_sensitivity_cfg)
     tibble::tibble(
       item_id = rownames(fit$item_component_correlations),
       method = fit$method,
+      definition = "scored_response_pearson",
       u1 = fit$item_component_correlations[, 1],
       u2 = fit$item_component_correlations[, 2]
     )
@@ -2267,7 +2536,10 @@ run_method_sensitivity_summary <- function(cfg = default_method_sensitivity_cfg)
   write_csv(scale_prediction_tbl, file.path(cfg$out_dir, "method_sensitivity_scale_prediction.csv"))
   write_csv(scale_prediction_tbl, file.path(cfg$out_dir, "method_sensitivity_fixed_map_scale_readout.csv"))
   
-  leave_one_scale_out_prediction_tbl <- dplyr::bind_rows(lapply(fits, function(fit) {
+  leave_one_scale_out_prediction_tbl <- checkpoint_table(
+    cfg$.checkpoint_context, "loso",
+    compute = function() {
+      dplyr::bind_rows(lapply(fits, function(fit) {
     messagef("Leave-one-scale-out prediction for %s", fit$method)
     leave_one_scale_out_prediction_for_method(
       fit_reference = fit,
@@ -2279,6 +2551,11 @@ run_method_sensitivity_summary <- function(cfg = default_method_sensitivity_cfg)
       parallel = isTRUE(cfg$post_parallel_diagnostics)
     )
   }))
+    },
+    required_columns = c("method", "scale_name", "n_items_selected", "cv_r2"),
+    expected_rows = length(fits) * ncol(scale_scores),
+    key_columns = c("method", "scale_name")
+  )
   write_csv(
     leave_one_scale_out_prediction_tbl,
     file.path(cfg$out_dir, "method_sensitivity_leave_one_scale_out_prediction.csv")
@@ -2310,7 +2587,10 @@ run_method_sensitivity_summary <- function(cfg = default_method_sensitivity_cfg)
     file.path(cfg$out_dir, "method_sensitivity_distance_preservation.csv")
   )
   
-  full_pipeline_stability_tbl <- dplyr::bind_rows(lapply(seq_len(nrow(method_specs)), function(i) {
+  full_pipeline_stability_tbl <- checkpoint_table(
+    cfg$.checkpoint_context, "full_refit",
+    compute = function() {
+      dplyr::bind_rows(lapply(seq_len(nrow(method_specs)), function(i) {
     weighting_mode <- method_specs$weighting_mode[[i]]
     decomp_method <- method_specs$decomp_method[[i]]
     label <- method_label(weighting_mode, decomp_method)
@@ -2330,12 +2610,20 @@ run_method_sensitivity_summary <- function(cfg = default_method_sensitivity_cfg)
     ) |>
       dplyr::mutate(method = label, .before = 1)
   }))
+    },
+    required_columns = c("method", "rep", "axis_corr_mean", "selection_jaccard", "aligned_weight_correlation"),
+    expected_rows = nrow(method_specs) * resolve_stability_reps(cfg, "full_refit"),
+    key_columns = c("method", "rep")
+  )
   write_csv(
     full_pipeline_stability_tbl,
     file.path(cfg$out_dir, "method_sensitivity_split_half_full_refit_stability.csv")
   )
   
-  fixed_selection_stability_tbl <- dplyr::bind_rows(lapply(fits, function(fit) {
+  fixed_selection_stability_tbl <- checkpoint_table(
+    cfg$.checkpoint_context, "fixed_selection",
+    compute = function() {
+      dplyr::bind_rows(lapply(fits, function(fit) {
     messagef("Split-half fixed-selection stability for %s", fit$method)
     split_half_fixed_selection_stability(
       X_raw = X_raw,
@@ -2346,6 +2634,11 @@ run_method_sensitivity_summary <- function(cfg = default_method_sensitivity_cfg)
     ) |>
       dplyr::mutate(method = fit$method, .before = 1)
   }))
+    },
+    required_columns = c("method", "rep", "axis_corr_mean", "n_fixed_items_used"),
+    expected_rows = length(fits) * resolve_stability_reps(cfg, "fixed_selection"),
+    key_columns = c("method", "rep")
+  )
   write_csv(
     fixed_selection_stability_tbl,
     file.path(cfg$out_dir, "method_sensitivity_split_half_fixed_selection_stability.csv")
@@ -2369,7 +2662,10 @@ run_method_sensitivity_summary <- function(cfg = default_method_sensitivity_cfg)
     )
   write_csv(selection_stability_tbl, file.path(cfg$out_dir, "method_sensitivity_selection_stability.csv"))
   
-  baseline_tbl <- dplyr::bind_rows(lapply(id_guided_methods, function(method_name) {
+  baseline_tbl <- checkpoint_table(
+    cfg$.checkpoint_context, "matched_random_baselines",
+    compute = function() {
+      dplyr::bind_rows(lapply(id_guided_methods, function(method_name) {
     fit <- fits[[method_name]]
     messagef("Matched random-subset baseline for %s", fit$method)
     matched_random_subset_baseline(
@@ -2382,6 +2678,11 @@ run_method_sensitivity_summary <- function(cfg = default_method_sensitivity_cfg)
       parallel = isTRUE(cfg$post_parallel_diagnostics)
     )
   }))
+    },
+    required_columns = c("target_method", "subset_mode", "rep", "pc12_explained_variance_ratio", "cv_r2_scale_prediction_mean"),
+    expected_rows = length(id_guided_methods) * length(cfg$baseline_subset_modes) * as.integer(cfg$baseline_reps),
+    key_columns = c("target_method", "subset_mode", "rep")
+  )
   write_csv(
     baseline_tbl,
     file.path(cfg$out_dir, "method_sensitivity_matched_random_subset_baseline.csv")
@@ -2416,6 +2717,9 @@ run_method_sensitivity_summary <- function(cfg = default_method_sensitivity_cfg)
       method = fit$method,
       weighting_mode = fit$weighting_mode,
       decomposition = fit$decomp_method,
+      input_encoding = fit$input_encoding,
+      variance_definition = fit$variance_definition,
+      n_components_fitted = fit$rank,
       n_items_selected = length(fit$selected_items),
       pc1_explained_variance_ratio = fit$explained_variance_ratio[[1]],
       pc2_explained_variance_ratio = fit$explained_variance_ratio[[2]],
