@@ -1,0 +1,6 @@
+Item selection,Items,Distance ρ,Neighbour overlap (%),Mean scale-score R²
+Full questionnaire,163,0.639,5.87,0.430
+TwoNN (ordinal),113,0.618,5.88,0.401
+Linear reconstruction,113,0.606,5.58,0.420
+TwoNN (nominal),108,0.628,5.21,0.411
+Linear reconstruction,108,0.613,5.61,0.420

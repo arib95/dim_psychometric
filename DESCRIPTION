@@ -1,0 +1,13 @@
+Package: epmResponseProfiles
+Type: Project
+Title: Intrinsic Dimension Item Selection for Compact Representation of Response Profiles
+Version: 0.2.0
+Imports:
+    cluster,
+    ggplot2,
+    parallelly,
+    ragg,
+    readr,
+    renv,
+    RhpcBLASctl,
+    tidyselect

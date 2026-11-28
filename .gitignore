@@ -1,4 +1,14 @@
-.Rproj.user
+.DS_Store
 .Rhistory
 .RData
 .Ruserdata
+.Rproj.user/
+.Renviron
+__pycache__/
+/artifacts_10052026/
+/out/
+/runs/
+/renv/library/
+/renv/staging/
+/renv/cache/
+/renv/cellar/
